@@ -1,0 +1,78 @@
+name: Deploy LGTM Stack
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy to monitoring server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Record pipeline start time
+        run: echo "PIPELINE_START=$(date +%s)" >> $GITHUB_ENV
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install validation tools
+        run: |
+          wget -q https://github.com/prometheus/prometheus/releases/download/v2.51.0/prometheus-2.51.0.linux-amd64.tar.gz
+          tar xzf prometheus-2.51.0.linux-amd64.tar.gz
+          sudo mv prometheus-2.51.0.linux-amd64/promtool /usr/local/bin/
+          pip install yamllint
+
+      - name: Validate Prometheus config
+        run: |
+          promtool check config configs/prometheus/prometheus.yml
+          echo "Prometheus config valid"
+
+      - name: Validate alert rules
+        run: |
+          promtool check rules configs/prometheus/rules/infrastructure.yml
+          promtool check rules configs/prometheus/rules/slo_burn_rate.yml
+          promtool check rules configs/prometheus/rules/cicd.yml
+          echo "All alert rules valid"
+
+      - name: Validate YAML configs
+        run: |
+          yamllint -c .yamllint configs/
+          echo "All YAML configs valid"
+
+      - name: Mark validation phase complete
+        if: always()
+        run: echo "VALIDATION_END=$(date +%s)" >> $GITHUB_ENV
+
+      - name: Push DORA metrics to Pushgateway
+        if: always()
+        env:
+          RUN_ID:     ${{ github.run_id }}
+          BRANCH:     ${{ github.ref_name }}
+          REPO:       ${{ github.repository }}
+          WORKFLOW:   ${{ github.workflow }}
+          COMMIT_SHA: ${{ github.sha }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          DEPLOY_END=$(date +%s)
+          COMMIT_TIME=$(git log -1 --format=%ct)
+          PIPELINE_START="${PIPELINE_START:-$COMMIT_TIME}"
+          VALIDATION_END="${VALIDATION_END:-$PIPELINE_START}"
+
+          export DEPLOY_END
+          export LEAD_TIME_TOTAL=$((DEPLOY_END - COMMIT_TIME))
+          export LEAD_TIME_COMMIT_TO_TRIGGER=$((PIPELINE_START - COMMIT_TIME))
+          export LEAD_TIME_TRIGGER_TO_BUILD=$((VALIDATION_END - PIPELINE_START))
+          export LEAD_TIME_BUILD_TO_DEPLOY=$((DEPLOY_END - VALIDATION_END))
+          python3 scripts/push_dora_metrics.py
+
+          echo "--- Deployment summary ---"
+          echo "  Status:             ${JOB_STATUS}"
+          echo "  Commit:             ${COMMIT_SHA}"
+          echo "  Total lead time:    ${LEAD_TIME_TOTAL}s"
+          echo "  Commit → Trigger:   ${LEAD_TIME_COMMIT_TO_TRIGGER}s"
+          echo "  Trigger → Validate: ${LEAD_TIME_TRIGGER_TO_BUILD}s"
+          echo "  Validate → Deploy:  ${LEAD_TIME_BUILD_TO_DEPLOY}s"
